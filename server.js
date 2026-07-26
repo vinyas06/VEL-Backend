@@ -185,35 +185,9 @@ function sha256(value) {
   return crypto.createHash('sha256').update(String(value || "")).digest('hex');
 }
 
-// Environment static main admins configuration
-const staticMainAdmins = [
-  process.env.VINYAS_PASSWORD ? {
-    username: "vinyas06",
-    password: process.env.VINYAS_PASSWORD,
-    name: "Vinyas",
-    email: "vinyassharana06@gmail.com",
-    role: "main_admin",
-    roleLabel: "Main Admin"
-  } : null,
-  process.env.SHERA_PASSWORD ? {
-    username: "shera75",
-    password: process.env.SHERA_PASSWORD,
-    name: "Shera Mohandas Kolalagiri",
-    email: "mohandassharana06@gmail.com",
-    role: "main_admin",
-    roleLabel: "Main Admin"
-  } : null,
-].filter(Boolean);
-
 // Helper to normalize input fields
 const normalizeEmail = (value = "") => value.trim().toLowerCase();
 const normalizeLoginId = (value = "") => value.trim().toLowerCase();
-const secureCompare = (left, right) => {
-  const leftBuffer = Buffer.from(String(left || ""));
-  const rightBuffer = Buffer.from(String(right || ""));
-  return leftBuffer.length === rightBuffer.length &&
-    crypto.timingSafeEqual(leftBuffer, rightBuffer);
-};
 const ACCESS_TOKEN_TTL = process.env.ACCESS_TOKEN_TTL || '15m';
 const REFRESH_TOKEN_TTL = process.env.REFRESH_TOKEN_TTL || '7d';
 
@@ -225,6 +199,7 @@ const buildTokenPayload = (user = {}) => ({
   permissions: Array.isArray(user.permissions) ? user.permissions : [],
   companyKey: user.companyKey || "vel",
   driverId: user.driverId || undefined,
+  firebaseUid: user.firebaseUid || undefined,
 });
 
 const issueTokens = (user) => {
@@ -234,7 +209,13 @@ const issueTokens = (user) => {
       expiresIn: ACCESS_TOKEN_TTL,
     }),
     refreshToken: jwt.sign(
-      { loginId: payload.loginId, role: payload.role, driverId: payload.driverId, tokenType: 'refresh' },
+      {
+        loginId: payload.loginId,
+        role: payload.role,
+        driverId: payload.driverId,
+        firebaseUid: payload.firebaseUid,
+        tokenType: 'refresh',
+      },
       REFRESH_SECRET,
       { expiresIn: REFRESH_TOKEN_TTL },
     ),
@@ -329,7 +310,95 @@ const loginRateLimit = (req, res, next) => {
 
 // --- AUTHENTICATION ENDPOINTS ---
 
-// Login endpoint (replacing insecure client-side comparison)
+const PORTAL_ROLES = new Set(['main_admin', 'admin', 'staff', 'operations']);
+const portalRoleLabel = (role) => ({
+  main_admin: 'Main Admin',
+  admin: 'Secondary Admin',
+  staff: 'Office Staff',
+  operations: 'Operations Team',
+}[role] || 'Staff');
+
+// Firebase Authentication verifies identity; Firestore controls portal access and role.
+app.post('/api/auth/firebase', loginRateLimit, async (req, res) => {
+  try {
+    const idToken = String(req.body?.idToken || '');
+    const companyKey = normalizeLoginId(req.body?.companyKey || 'vel');
+    if (!idToken) {
+      return res.status(400).json({ error: 'Firebase ID token is required.' });
+    }
+
+    const decoded = await admin.auth().verifyIdToken(idToken, true);
+    const email = normalizeEmail(decoded.email || '');
+    if (!email || decoded.email_verified !== true) {
+      return res.status(403).json({ error: 'A verified Firebase email is required.' });
+    }
+
+    const expectedDocId = `${companyKey}__${email}`;
+    let portalUserDoc = await db.collection('portal_users').doc(expectedDocId).get();
+    if (!portalUserDoc.exists) {
+      const emailMatch = await db.collection('portal_users')
+        .where('email', '==', email)
+        .limit(1)
+        .get();
+      portalUserDoc = emailMatch.empty ? null : emailMatch.docs[0];
+    }
+
+    if (!portalUserDoc) {
+      return res.status(403).json({
+        error: 'This Google/Firebase account has not been granted portal access.',
+      });
+    }
+
+    const portalUser = portalUserDoc.data();
+    if (normalizeLoginId(portalUser.companyKey || 'vel') !== companyKey) {
+      return res.status(403).json({ error: 'This account does not belong to the selected workspace.' });
+    }
+    if (portalUser.status !== 'approved') {
+      return res.status(403).json({
+        error: portalUser.status === 'pending'
+          ? 'Your registration is waiting for main admin approval.'
+          : 'This user is not approved to login.',
+      });
+    }
+
+    const role = portalUser.role || portalUser.requestedRole || 'staff';
+    if (!PORTAL_ROLES.has(role)) {
+      return res.status(403).json({ error: 'This account does not have an authorized portal role.' });
+    }
+
+    const firebaseProvider = decoded.firebase?.sign_in_provider || 'firebase';
+    await portalUserDoc.ref.update({
+      firebaseUid: decoded.uid,
+      authProvider: firebaseProvider,
+      lastLoginAt: new Date().toISOString(),
+      passwordHash: admin.firestore.FieldValue.delete(),
+    });
+
+    const authUser = {
+      ...portalUser,
+      email,
+      name: portalUser.name || decoded.name || email,
+      loginId: portalUser.username || email,
+      role,
+      roleLabel: portalRoleLabel(role),
+      companyKey,
+      firebaseUid: decoded.uid,
+    };
+
+    return res.json({
+      ...issueTokens(authUser),
+      user: safeUserResponse(authUser),
+    });
+  } catch (error) {
+    if (error?.code?.startsWith('auth/')) {
+      return res.status(401).json({ error: 'Invalid or expired Firebase session.' });
+    }
+    console.error('Firebase login route error:', error);
+    return res.status(500).json({ error: 'Internal server error during Firebase authentication.' });
+  }
+});
+
+// Driver credentials remain on the legacy endpoint; portal admins cannot use it.
 app.post('/api/auth/login', loginRateLimit, async (req, res) => {
   try {
     const { companyKey, username, password } = req.body;
@@ -339,84 +408,7 @@ app.post('/api/auth/login', loginRateLimit, async (req, res) => {
       return res.status(400).json({ error: "Username and password are required." });
     }
 
-    // 1. Check for Static Environment Main Admins
-    const matchingStaticAdmin = staticMainAdmins.find((adminUser) => {
-      if (adminUser.username !== safeLoginId) return false;
-      const expected = Buffer.from(String(adminUser.password));
-      const supplied = Buffer.from(String(password));
-      return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
-    });
-
-    if (matchingStaticAdmin && companyKey === 'vel') {
-      const authUser = {
-        ...matchingStaticAdmin,
-        loginId: matchingStaticAdmin.username,
-        companyKey,
-        companyName: "Veerashaiva Express Logistics",
-      };
-
-      return res.json({
-        ...issueTokens(authUser),
-        user: safeUserResponse(authUser),
-      });
-    }
-
-    // 2. Check portal_users collection
-    const portalUserSnap = await db.collection('portal_users')
-      .where('companyKey', '==', companyKey)
-      .where('username', '==', safeLoginId)
-      .limit(1)
-      .get();
-
-    if (!portalUserSnap.empty) {
-      const portalUserDoc = portalUserSnap.docs[0];
-      const portalUser = portalUserDoc.data();
-      
-      if (!portalUser.passwordHash) {
-        return res.status(400).json({ error: "Account configuration error. Please contact the main admin." });
-      }
-
-      const isBcryptHash = String(portalUser.passwordHash).startsWith('$2');
-      const passwordMatches = isBcryptHash
-        ? await bcrypt.compare(password, portalUser.passwordHash)
-        : secureCompare(sha256(password), portalUser.passwordHash);
-      if (!passwordMatches) {
-        return res.status(400).json({ error: "Invalid credentials." });
-      }
-
-      if (portalUser.status !== 'approved') {
-        return res.status(403).json({
-          error: portalUser.status === 'pending'
-            ? "Your registration is waiting for main admin approval."
-            : "This user is not approved to login."
-        });
-      }
-
-      if (!isBcryptHash) {
-        await portalUserDoc.ref.update({
-          passwordHash: await bcrypt.hash(password, 12),
-          passwordMigratedAt: new Date().toISOString(),
-        });
-      }
-      const authUser = {
-        ...portalUser,
-        loginId: portalUser.username,
-        role: portalUser.role || portalUser.requestedRole || "admin",
-        roleLabel: portalUser.role === 'admin'
-          ? 'Secondary Admin'
-          : portalUser.role === 'staff'
-            ? 'Office Staff'
-            : 'Operations Team',
-        companyKey,
-      };
-
-      return res.json({
-        ...issueTokens(authUser),
-        user: safeUserResponse(authUser),
-      });
-    }
-
-    // 3. Check drivers collection
+    // Check drivers collection
     const driverSnap = await db.collection('drivers')
       .where('driverLoginId', '==', safeLoginId)
       .limit(1)
@@ -505,21 +497,28 @@ app.post('/api/auth/refresh', async (req, res) => {
           roleLabel: 'Driver',
         };
       }
-    } else {
+    } else if (claims.firebaseUid) {
+      const firebaseUser = await admin.auth().getUser(claims.firebaseUid);
+      if (firebaseUser.disabled) {
+        return res.status(403).json({ error: 'Firebase account is disabled.' });
+      }
       const portalSnap = await db.collection('portal_users')
-        .where('username', '==', normalizeLoginId(claims.loginId))
+        .where('firebaseUid', '==', claims.firebaseUid)
         .limit(1)
         .get();
       if (!portalSnap.empty && portalSnap.docs[0].data().status === 'approved') {
         const portalUser = portalSnap.docs[0].data();
+        const role = portalUser.role || portalUser.requestedRole || 'staff';
+        if (!PORTAL_ROLES.has(role)) {
+          return res.status(403).json({ error: 'Portal role is no longer authorized.' });
+        }
         authUser = {
           ...portalUser,
           loginId: portalUser.username,
-          role: portalUser.role || portalUser.requestedRole || 'staff',
+          role,
+          roleLabel: portalRoleLabel(role),
+          firebaseUid: claims.firebaseUid,
         };
-      } else {
-        const staticUser = staticMainAdmins.find((user) => user.username === claims.loginId);
-        if (staticUser) authUser = { ...staticUser, loginId: staticUser.username };
       }
     }
 
@@ -535,15 +534,26 @@ app.post('/api/auth/refresh', async (req, res) => {
 // Register request endpoint (inserts securely)
 app.post('/api/auth/register-request', async (req, res) => {
   try {
-    const { name, username, email, password, companyKey, companyName, requestedRole } = req.body;
+    const { idToken, name, username, email, companyKey, companyName, requestedRole } = req.body;
 
-    if (!name || !username || !email || !password || !companyKey) {
+    if (!idToken || !name || !username || !email || !companyKey) {
       return res.status(400).json({ error: "Missing required registration details." });
+    }
+
+    const decoded = await admin.auth().verifyIdToken(String(idToken), true);
+    const safeEmail = normalizeEmail(email);
+    const safeUsername = normalizeLoginId(username);
+    const safeCompanyKey = normalizeLoginId(companyKey);
+    if (!decoded.email || normalizeEmail(decoded.email) !== safeEmail) {
+      return res.status(403).json({ error: 'Firebase account does not match the registration email.' });
+    }
+    if (!PORTAL_ROLES.has(requestedRole || 'admin') || requestedRole === 'main_admin') {
+      return res.status(400).json({ error: 'Invalid requested role.' });
     }
 
     // Check if user already exists
     const existingSnap = await db.collection('portal_users')
-      .where('username', '==', username.toLowerCase())
+      .where('username', '==', safeUsername)
       .limit(1)
       .get();
 
@@ -551,18 +561,19 @@ app.post('/api/auth/register-request', async (req, res) => {
       return res.status(400).json({ error: "Username is already registered." });
     }
 
-    if (String(password).length < 10) {
-      return res.status(400).json({ error: 'Password must contain at least 10 characters.' });
+    const userDocId = `${safeCompanyKey}__${safeEmail}`;
+    const existingEmailDoc = await db.collection('portal_users').doc(userDocId).get();
+    if (existingEmailDoc.exists) {
+      return res.status(400).json({ error: 'Email is already registered.' });
     }
-    const passwordHash = await bcrypt.hash(password, 12);
-    const userDocId = `${companyKey.trim().toLowerCase()}__${email.trim().toLowerCase()}`;
 
     await db.collection('portal_users').doc(userDocId).set({
-      name,
-      username: username.toLowerCase().trim(),
-      email: email.toLowerCase().trim(),
-      passwordHash,
-      companyKey,
+      name: String(name).trim(),
+      username: safeUsername,
+      email: safeEmail,
+      firebaseUid: decoded.uid,
+      authProvider: decoded.firebase?.sign_in_provider || 'password',
+      companyKey: safeCompanyKey,
       companyName: companyName || "Veerashaiva Express Logistics",
       requestedRole: requestedRole || "admin",
       status: "pending",
@@ -571,6 +582,9 @@ app.post('/api/auth/register-request', async (req, res) => {
 
     res.status(201).json({ success: "Registration request submitted. Awaiting admin approval." });
   } catch (error) {
+    if (error?.code?.startsWith('auth/')) {
+      return res.status(401).json({ error: 'Invalid or expired Firebase registration session.' });
+    }
     console.error("Register request error:", error);
     res.status(500).json({ error: "Internal server error during registration." });
   }
