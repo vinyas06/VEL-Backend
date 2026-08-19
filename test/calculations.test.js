@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getDriverMonthSummary } from "../calculations.js";
+import {
+  calculateRuleBasedCommission,
+  getDriverMonthSummary,
+} from "../calculations.js";
 
 const trip = (freight, extra = {}) => ({
   id: `trip-${freight}`,
@@ -106,4 +109,54 @@ test("per-kilometre salary ignores invalid or negative odometer spans", () => {
   assert.equal(summary.totalKmDriven, 250);
   assert.equal(summary.distanceEarnings, 1000);
   assert.equal(summary.grossPayable, 6000);
+});
+
+test("commission rules override the default rate and return trip details", () => {
+  const result = calculateRuleBasedCommission(
+    { name: "Driver One", salaryType: "commission", commissionRate: 5 },
+    [trip(10000, { id: "matched", vehicleType: "Truck" }), trip(2000, { id: "default" })],
+    [{
+      id: "truck-rule",
+      name: "Truck fixed payout",
+      vehicleType: "Truck",
+      commissionType: "fixed",
+      commissionValue: 750,
+      status: "active",
+    }],
+    { from: "2026-07-01", to: "2026-07-31" },
+  );
+
+  assert.equal(result.commissionEarned, 850);
+  assert.deepEqual(
+    result.details.map(({ bookingId, ruleName, earning }) => ({ bookingId, ruleName, earning })),
+    [
+      { bookingId: "matched", ruleName: "Truck fixed payout", earning: 750 },
+      { bookingId: "default", ruleName: "Driver default", earning: 100 },
+    ],
+  );
+});
+
+test("historical salary schemes prevent commission on fixed and per-km months", () => {
+  const result = calculateRuleBasedCommission(
+    {
+      name: "Driver One",
+      salaryType: "commission",
+      commissionRate: 9,
+      salaryHistory: [
+        { effectiveMonth: "2026-06", salaryType: "fixed", commissionRate: 0 },
+        { effectiveMonth: "2026-07", salaryType: "fixed_km", commissionRate: 15 },
+        { effectiveMonth: "2026-08", salaryType: "commission", commissionRate: 10 },
+      ],
+    },
+    [
+      trip(10000, { id: "june", loadingDate: "2026-06-15" }),
+      trip(10000, { id: "july", loadingDate: "2026-07-15" }),
+      trip(10000, { id: "august", loadingDate: "2026-08-15" }),
+    ],
+    [{ commissionType: "percentage", commissionValue: 50, status: "active" }],
+    { from: "2026-06-01", to: "2026-08-31" },
+  );
+
+  assert.equal(result.commissionEarned, 5000);
+  assert.deepEqual(result.details.map((item) => item.earning), [0, 0, 5000]);
 });

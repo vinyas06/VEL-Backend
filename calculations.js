@@ -214,7 +214,7 @@ export const getRecordMonthKey = (record = {}) =>
 const getDriverRecordName = (record = {}) =>
   record.driverName || record.payeeName || record.payee || record.targetName || "";
 
-const getActiveSalaryScheme = (driver, month) => {
+export const getActiveSalaryScheme = (driver, month) => {
   if (driver.salaryHistory && driver.salaryHistory.length > 0) {
     const validSchemes = driver.salaryHistory.filter(h => h.effectiveMonth <= month);
     if (validSchemes.length > 0) {
@@ -228,6 +228,111 @@ const getActiveSalaryScheme = (driver, month) => {
     }
   }
   return driver;
+};
+
+const normalizeValue = (value) => String(value || "").trim().toLowerCase();
+
+const valuesMatch = (actual, expected) =>
+  !expected || normalizeValue(actual) === normalizeValue(expected);
+
+const roundMoney = (value) => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.round((parsed + Number.EPSILON) * 100) / 100;
+};
+
+export const calculateRuleBasedCommission = (
+  driver = {},
+  bookings = [],
+  rules = [],
+  range = {},
+) => {
+  const driverName = normalizeValue(driver.name);
+  const details = bookings
+    .filter((booking) => {
+      const date = String(
+        booking.loadingDate || booking.date || booking.createdAt || "",
+      ).slice(0, 10);
+      return (
+        date &&
+        (!range.from || date >= range.from) &&
+        (!range.to || date <= range.to) &&
+        [booking.driver, booking.driver2].some(
+          (name) => normalizeValue(name) === driverName,
+        )
+      );
+    })
+    .map((booking) => {
+      const date = String(
+        booking.loadingDate || booking.date || booking.createdAt || "",
+      ).slice(0, 10);
+      const scheme = getActiveSalaryScheme(driver, date.slice(0, 7));
+      const salaryType = scheme.salaryType || "fixed";
+      const earnsCommission = ["commission", "fixed_commission"].includes(
+        salaryType,
+      );
+      const matchingRules = earnsCommission
+        ? rules
+            .filter(
+              (rule) => normalizeValue(rule.status || "active") === "active",
+            )
+            .filter((rule) => !rule.effectiveFrom || date >= rule.effectiveFrom)
+            .filter((rule) => !rule.effectiveTo || date <= rule.effectiveTo)
+            .filter((rule) => valuesMatch(driver.category, rule.driverCategory))
+            .filter((rule) => valuesMatch(booking.vehicleType, rule.vehicleType))
+            .filter((rule) => valuesMatch(booking.serviceType, rule.serviceType))
+            .filter((rule) => valuesMatch(booking.tripType, rule.tripType))
+            .filter(
+              (rule) =>
+                !rule.city ||
+                valuesMatch(booking.from, rule.city) ||
+                valuesMatch(booking.to, rule.city),
+            )
+            .map((rule) => ({
+              ...rule,
+              specificity: [
+                rule.driverCategory,
+                rule.vehicleType,
+                rule.serviceType,
+                rule.tripType,
+                rule.city,
+              ].filter(Boolean).length,
+            }))
+            .sort(
+              (a, b) =>
+                b.specificity - a.specificity ||
+                Number(b.priority || 0) - Number(a.priority || 0),
+            )
+        : [];
+      const rule = matchingRules[0];
+      const freight = roundMoney(booking.freight);
+      const defaultRate = roundMoney(scheme.commissionRate);
+      const earning = !earnsCommission
+        ? 0
+        : rule?.commissionType === "fixed"
+          ? roundMoney(rule.commissionValue)
+          : roundMoney(
+              freight *
+                (Number(rule?.commissionValue ?? defaultRate) / 100),
+            );
+
+      return {
+        bookingId: booking.id || "",
+        trackingId: booking.trackingId || "",
+        ruleId: rule?.id || null,
+        ruleName: rule?.name || (earnsCommission ? "Driver default" : "No commission"),
+        commissionType: rule?.commissionType || "percentage",
+        commissionValue: rule?.commissionValue ?? defaultRate,
+        earning,
+      };
+    });
+
+  return {
+    commissionEarned: roundMoney(
+      details.reduce((sum, item) => sum + item.earning, 0),
+    ),
+    details,
+  };
 };
 
 export const getDriverMonthSummary = (

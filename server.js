@@ -7,7 +7,11 @@ import bcrypt from 'bcryptjs';
 import admin from 'firebase-admin';
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { getPartyFinancialSummary, getDriverMonthSummary } from './calculations.js';
+import {
+  calculateRuleBasedCommission,
+  getPartyFinancialSummary,
+  getDriverMonthSummary,
+} from './calculations.js';
 import {
   calculateDriverSettlement,
   FINANCE_TRANSACTION_TYPES,
@@ -803,76 +807,6 @@ const monthKeysInRange = (from, to) => {
 const recordDriverName = (record = {}) =>
   record.driverName || record.payeeName || record.payee || record.targetName || "";
 
-const normalizedEqual = (actual, expected) =>
-  !expected || String(actual || "").trim().toLowerCase() === String(expected).trim().toLowerCase();
-
-const calculateRuleBasedCommission = (driver, bookings, rules, range) => {
-  if ((driver.salaryType || 'fixed') === 'fixed') return null;
-  const driverBookings = bookings.filter((booking) => {
-    const date = String(booking.loadingDate || booking.date || booking.createdAt || "").slice(0, 10);
-    return (
-      date >= range.from &&
-      date <= range.to &&
-      (booking.driver === driver.name || booking.driver2 === driver.name)
-    );
-  });
-  let matchedRuleCount = 0;
-  const details = driverBookings.map((booking) => {
-    const date = String(booking.loadingDate || booking.date || booking.createdAt || "").slice(0, 10);
-    const matchingRules = rules
-      .filter((rule) => String(rule.status || 'active').toLowerCase() === 'active')
-      .filter((rule) => !rule.effectiveFrom || date >= rule.effectiveFrom)
-      .filter((rule) => !rule.effectiveTo || date <= rule.effectiveTo)
-      .filter((rule) => normalizedEqual(driver.category, rule.driverCategory))
-      .filter((rule) => normalizedEqual(booking.vehicleType, rule.vehicleType))
-      .filter((rule) => normalizedEqual(booking.serviceType, rule.serviceType))
-      .filter((rule) => normalizedEqual(booking.tripType, rule.tripType))
-      .filter(
-        (rule) =>
-          !rule.city ||
-          normalizedEqual(booking.from, rule.city) ||
-          normalizedEqual(booking.to, rule.city),
-      )
-      .map((rule) => ({
-        ...rule,
-        specificity: [
-          rule.driverCategory,
-          rule.vehicleType,
-          rule.serviceType,
-          rule.tripType,
-          rule.city,
-        ].filter(Boolean).length,
-      }))
-      .sort(
-        (a, b) =>
-          b.specificity - a.specificity ||
-          Number(b.priority || 0) - Number(a.priority || 0),
-      );
-    const rule = matchingRules[0];
-    const freight = roundMoney(booking.freight);
-    let earning;
-    if (rule) {
-      matchedRuleCount += 1;
-      earning = rule.commissionType === 'fixed'
-        ? roundMoney(rule.commissionValue)
-        : roundMoney(freight * (Number(rule.commissionValue || 0) / 100));
-    } else {
-      earning = roundMoney(freight * (Number(driver.commissionRate || 0) / 100));
-    }
-    return {
-      bookingId: booking.id,
-      ruleId: rule?.id || null,
-      ruleName: rule?.name || 'Driver default',
-      earning,
-    };
-  });
-  if (matchedRuleCount === 0) return null;
-  return {
-    commissionEarned: roundMoney(details.reduce((sum, item) => sum + item.earning, 0)),
-    details,
-  };
-};
-
 const legacyFinanceEntries = (
   driver,
   transactions,
@@ -976,23 +910,28 @@ const loadDriverFinanceContext = async (driverId, range) => {
       fixedSalary: roundMoney(total.fixedSalary + summary.fixedSalary),
       commissionEarned: roundMoney(total.commissionEarned + summary.commissionEarned),
       distanceEarnings: roundMoney(total.distanceEarnings + summary.distanceEarnings),
+      bookingAmount: roundMoney(total.bookingAmount + summary.bookingAmount),
+      tripCount: total.tripCount + summary.tripCount,
     }),
-    { grossPayable: 0, totalDeductions: 0, fixedSalary: 0, commissionEarned: 0, distanceEarnings: 0 },
+    { grossPayable: 0, totalDeductions: 0, fixedSalary: 0, commissionEarned: 0, distanceEarnings: 0, bookingAmount: 0, tripCount: 0 },
   );
+  if (salarySummaries.length === 1) {
+    salarySummary.salaryType = salarySummaries[0].salaryType;
+    salarySummary.commissionRate = salarySummaries[0].commissionRate;
+    salarySummary.kmRate = salarySummaries[0].kmRate;
+  }
   const ruleCommission = calculateRuleBasedCommission(
     driver,
     bookings,
     commissionRules,
     range,
   );
-  if (ruleCommission) {
-    salarySummary.commissionEarned = ruleCommission.commissionEarned;
-    salarySummary.grossPayable = roundMoney(
-      salarySummary.fixedSalary +
-        salarySummary.distanceEarnings +
-        ruleCommission.commissionEarned,
-    );
-  }
+  salarySummary.commissionEarned = ruleCommission.commissionEarned;
+  salarySummary.grossPayable = roundMoney(
+    salarySummary.fixedSalary +
+      salarySummary.distanceEarnings +
+      ruleCommission.commissionEarned,
+  );
   const allLedgerEntries = [
     ...ledgerEntries,
     ...legacyFinanceEntries(driver, transactions, submissions, migratedLegacyIds),
@@ -1020,7 +959,7 @@ const loadDriverFinanceContext = async (driverId, range) => {
       ...summary,
       advanceRemaining: lifetimeAdvanceSummary.advanceRemaining,
       salaryBreakdown: salarySummary,
-      commissionRuleDetails: ruleCommission?.details || [],
+      commissionRuleDetails: ruleCommission.details,
       version: Number(stateSnap.data()?.version || 0),
     },
   };
