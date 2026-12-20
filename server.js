@@ -1,4 +1,6 @@
 import express from 'express';
+import { batteSummary } from './batte.js';
+import { getActiveSalaryScheme } from './calculations.js';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
@@ -652,7 +654,7 @@ app.get('/api/driver/dashboard-data', authenticateToken, requireRole('driver'), 
     const approvedSpent = driverTransactions
       .filter(t => 
         t.category !== "Driver Advance" &&
-        t.category !== "Driver Salary" &&
+        t.category !== "Driver Salary" && t.category !== "Driver Batte" &&
         t.deductionSource !== "driver_salary" &&
         t.type !== "IN" &&
         t.type !== "TRANSFER_IN"
@@ -745,7 +747,7 @@ app.get('/api/calculations/driver-salary/:driverName/:month', authenticateToken,
       return res.status(404).json({ error: `Driver '${driverName}' not found.` });
     }
 
-    const driver = driverSnap.docs[0].data();
+    const driver = { ...driverSnap.docs[0].data(), id: driverSnap.docs[0].id };
 
     // Parallel fetch of driver bookings, transactions, submissions, and odometer logs
     const [bookingsSnap, transactionsSnap, submissionsSnap, odoLogsSnap] = await Promise.all([
@@ -764,6 +766,7 @@ app.get('/api/calculations/driver-salary/:driverName/:month', authenticateToken,
       odoLogs = odoLogsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     }
 
+    transactions.push(...await loadDuties(driver.id));
     const summary = getDriverMonthSummary(driver, month, bookings, transactions, submissions, odoLogs);
 
     res.json(summary);
@@ -825,7 +828,7 @@ const legacyFinanceEntries = (
   const transactionEntries = transactions
     .filter(
       (record) =>
-        recordDriverName(record) === driverName &&
+        (record.category === 'Driver Batte' ? record.driverId === driver.id : recordDriverName(record) === driverName) &&
         !migratedLegacyIds.has(record.id),
     )
     .map((record) => {
@@ -833,7 +836,7 @@ const legacyFinanceEntries = (
       let transactionType = null;
       if (category === 'driver advance' || category === 'trip advance') {
         transactionType = FINANCE_TRANSACTION_TYPES.ADVANCE_GIVEN;
-      } else if (category === 'driver salary') {
+      } else if (category === 'driver salary' || category === 'driver batte') {
         transactionType = FINANCE_TRANSACTION_TYPES.SETTLEMENT_PAYMENT;
       } else if (category === 'bonus') {
         transactionType = FINANCE_TRANSACTION_TYPES.BONUS;
@@ -882,6 +885,80 @@ const legacyFinanceEntries = (
   return [...transactionEntries, ...pendingEntries];
 };
 
+const loadDuties = async driverId => {
+  const snap = await db.collection('batte_days').where('driverId','==',driverId).get();
+  return snap.docs.map(d => d.data());
+};
+
+app.post('/api/finance/drivers/:driverId/batte', authenticateToken, requireRole('admin','main_admin'), async (req,res) => {
+  try {
+    const {driverId} = req.params;
+    const {date,action,amount,rate,requestId,account} = req.body || {};
+    const today = new Date(Date.now()+19800000).toISOString().slice(0,10);
+    if (!/^[\w-]{1,128}$/.test(driverId) || !['mark','unmark','pay'].includes(action) ||
+        typeof date !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(date) || date > today ||
+        !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date) {
+      throw httpError(400,'Select a valid duty or payment date through today.');
+    }
+    const payment = action === 'pay';
+    if (payment && (!/^[a-f0-9-]{36}$/.test(requestId || '') || typeof account !== 'string' || !account.trim() ||
+        !Number.isFinite(amount) || amount <= 0 || amount > 1e8 || roundMoney(amount) !== amount)) {
+      throw httpError(400,'Enter a payment amount and account.');
+    }
+    const ref = db.collection('batte_days').doc(driverId+'_'+date);
+    const payments = db.collection('transactions');
+    const actor = req.user.firebaseUid;
+    const result = await db.runTransaction(async tx => {
+      const [user,doc,duty,days,paid] = await Promise.all([
+        tx.get(db.collection('portal_users').doc('vel__'+req.user.email)),
+        tx.get(db.collection('drivers').doc(driverId)), tx.get(ref),
+        tx.get(db.collection('batte_days').where('driverId','==',driverId)),
+        tx.get(payments.where('driverId','==',driverId)),
+      ]);
+      if (!user.exists || user.data().firebaseUid !== actor || user.data().status !== 'approved' ||
+          !['admin','main_admin'].includes(user.data().role)) throw httpError(403,'Admin access required.');
+      if (!doc.exists) throw httpError(404,'Driver not found.');
+      const driver = {...doc.data(),id:driverId};
+      const scheme = getActiveSalaryScheme(driver,date.slice(0,7));
+      const info = {driverId,date,createdAt:new Date().toISOString(),createdBy:actor};
+      const records = [...days.docs,...paid.docs].map(d=>d.data());
+      if (action === 'mark') {
+        if (duty.exists && !duty.data().voided) return {saved:true};
+        if (scheme.salaryType !== 'fixed_batte' || !Number.isFinite(rate) || rate <= 0 || rate > 1e8 ||
+            rate !== Number(scheme.batteRate) || roundMoney(rate)!==rate ||
+            date < String(driver.createdAt || '').slice(0,10)) throw httpError(409,'Check the effective salary scheme, start date and daily rate.');
+        tx.set(ref,{...info,batteDuty:true,rate});
+      } else if (action === 'unmark') {
+        if (!duty.exists || duty.data().voided) return {saved:true};
+        const remaining = records.filter(r=>!(r.batteDuty && r.date===date));
+        if (records.some(r=>r.category==='Driver Batte' && r.date>=date &&
+            batteSummary(driver,remaining,'',r.date).batteDueToDate<0)) throw httpError(409,'This duty day is already covered by a payment.');
+        tx.update(ref,{voided:true,voidedBy:actor,voidedAt:info.createdAt});
+      } else {
+        const paymentRef=payments.doc('batte_'+requestId);
+        const existing=await tx.get(paymentRef);
+        if (existing.exists) {
+          const prev=existing.data();
+          if (prev.driverId===driverId && prev.amount===amount && prev.date===date && prev.paymentAccount===account) return {saved:true};
+          throw httpError(409,'Payment reference already used.');
+        }
+        const accounts = await tx.get(db.collection('accounts').where('accountName','==',account).limit(1));
+        if (accounts.empty) throw httpError(400,'Select a valid payment account.');
+        const checkpoints = [date,...records.filter(r=>r.category==='Driver Batte' && r.date>date).map(r=>r.date)];
+        if (checkpoints.some(d=>batteSummary(driver,records,'',d).batteDueToDate<amount)) throw httpError(409,'Payment exceeds outstanding batte. Check the payment date and refresh the ledger.');
+        tx.create(paymentRef,{...info,category:'Driver Batte',type:'EXPENSE',amount,paymentAccount:account,
+          payee:driver.name,payeeName:driver.name,driverName:driver.name,targetName:driver.name,
+          voucherNo:'BAT-'+requestId,notes:cleanText(req.body.notes,160),status:'approved'});
+      }
+      tx.create(db.collection('activity_logs').doc(),{...info,action:'batte_'+action,amount:amount || duty.data()?.rate || rate || 0});
+      return {saved:true};
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.status || 500).json({error:err.status ? err.message : 'Unable to save batte. Refresh and retry.'});
+  }
+});
+
 const loadDriverFinanceContext = async (driverId, range) => {
   const driverDoc = await db.collection('drivers').doc(driverId).get();
   if (!driverDoc.exists) throw httpError(404, 'Driver not found.');
@@ -908,6 +985,7 @@ const loadDriverFinanceContext = async (driverId, range) => {
     ledgerEntries.map((entry) => entry.legacyDocumentId).filter(Boolean),
   );
 
+  transactions.push(...await loadDuties(driverId));
   const salarySummaries = monthKeysInRange(range.from, range.to).map((month) =>
     getDriverMonthSummary(driver, month, bookings, transactions, submissions, odoLogs),
   );
@@ -927,6 +1005,7 @@ const loadDriverFinanceContext = async (driverId, range) => {
     salarySummary.salaryType = salarySummaries[0].salaryType;
     salarySummary.commissionRate = salarySummaries[0].commissionRate;
     salarySummary.kmRate = salarySummaries[0].kmRate;
+    salarySummary.batteRate = salarySummaries[0].batteRate;
   }
   const ruleCommission = calculateRuleBasedCommission(
     driver,
@@ -934,10 +1013,11 @@ const loadDriverFinanceContext = async (driverId, range) => {
     commissionRules,
     range,
   );
+  Object.assign(salarySummary, batteSummary(driver, transactions, range.from, range.to));
   salarySummary.commissionEarned = ruleCommission.commissionEarned;
   salarySummary.grossPayable = roundMoney(
     salarySummary.fixedSalary +
-      salarySummary.distanceEarnings +
+      salarySummary.batteEarned + salarySummary.distanceEarnings +
       ruleCommission.commissionEarned,
   );
   const allLedgerEntries = [

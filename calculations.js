@@ -335,6 +335,8 @@ export const calculateRuleBasedCommission = (
   };
 };
 
+import { batteSummary } from './batte.js';
+
 export const getDriverMonthSummary = (
   driver = {},
   month,
@@ -346,7 +348,7 @@ export const getDriverMonthSummary = (
   const activeScheme = getActiveSalaryScheme(driver, month);
   const driverName = driver.name || "";
   const salaryType = activeScheme.salaryType || "fixed";
-  const commissionRate = salaryType === "fixed" ? 0 : toNumber(activeScheme.commissionRate);
+  const commissionRate = !["commission","fixed_commission"].includes(salaryType) ? 0 : toNumber(activeScheme.commissionRate);
   const fixedSalary = salaryType === "commission" ? 0 : toNumber(activeScheme.salary);
   const kmRate = toNumber(activeScheme.kmRate);
 
@@ -388,7 +390,8 @@ export const getDriverMonthSummary = (
     0
   );
   const commissionEarned = bookingAmount * (commissionRate / 100);
-  const grossPayable = fixedSalary + commissionEarned + distanceEarnings;
+  const batte = batteSummary(driver, transactions, month + '-01', month + '-31');
+  const grossPayable = fixedSalary + commissionEarned + distanceEarnings + batte.batteEarned;
   
   const approvedDeductions = transactions
     .filter(
@@ -436,7 +439,9 @@ export const getDriverMonthSummary = (
     pendingDeductions,
     totalDeductions: approvedDeductions + pendingDeductions,
     paidSalary,
-    remainingThisMonth: netPayable - paidSalary,
+    ...batte,
+    batteRate: Number(activeScheme.batteRate || 0),
+    remainingThisMonth: netPayable - paidSalary - batte.battePaid,
     netPayable,
   };
 };
