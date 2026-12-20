@@ -1,5 +1,7 @@
 import dotenv from 'dotenv';
-import admin from 'firebase-admin';
+import { cert, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
@@ -27,16 +29,16 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
   }
 }
 
-admin.initializeApp(serviceAccount
-  ? { credential: admin.credential.cert(serviceAccount) }
+initializeApp(serviceAccount
+  ? { credential: cert(serviceAccount) }
   : undefined);
 
-const authUser = await admin.auth().getUserByEmail(email);
+const authUser = await getAuth().getUserByEmail(email);
 if (authUser.disabled) {
   throw new Error('The Firebase Authentication user is disabled.');
 }
 
-const db = admin.firestore();
+const db = getFirestore();
 const docId = `${companyKey}__${email}`;
 const userRef = db.collection('portal_users').doc(docId);
 const existing = await userRef.get();
@@ -59,10 +61,10 @@ await userRef.set({
   status: 'approved',
   updatedAt: new Date().toISOString(),
   createdAt: existingData.createdAt || new Date().toISOString(),
-  passwordHash: admin.firestore.FieldValue.delete(),
+  passwordHash: FieldValue.delete(),
 }, { merge: true });
 
-await admin.auth().setCustomUserClaims(authUser.uid, {
+await getAuth().setCustomUserClaims(authUser.uid, {
   ...(authUser.customClaims || {}),
   portalRole: role,
   companyKey,

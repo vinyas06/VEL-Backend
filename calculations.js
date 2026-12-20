@@ -400,6 +400,7 @@ export const getDriverMonthSummary = (
     .reduce((sum, transaction) => sum + toNumber(transaction.amount), 0);
   
   const pendingDeductions = submissions
+    .filter(item => ['pending', 'pending approval'].includes(String(item.status || 'pending').toLowerCase()))
     .filter(
       (submission) =>
         getRecordMonthKey(submission) === month &&

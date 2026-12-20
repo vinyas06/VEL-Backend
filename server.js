@@ -3,8 +3,9 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import bcrypt from 'bcryptjs';
-import admin from 'firebase-admin';
+import { cert, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import {
@@ -24,14 +25,31 @@ import { Server } from 'socket.io';
 
 dotenv.config();
 
+// Keep the existing Admin SDK call sites while using the Firebase Admin v14
+// modular API, which is required when this project runs as an ES module.
+const admin = {
+  initializeApp,
+  credential: { cert },
+  auth: getAuth,
+  firestore: Object.assign(getFirestore, { FieldValue }),
+};
+
 const app = express();
+const onRender = process.env.RENDER === 'true';
 const allowedOrigins = [
   "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "http://127.0.0.1:4173",
+  "http://localhost:4173",
   "http://localhost:5174",
   "http://localhost:5175",
   "http://localhost:3000",
+  "https://veerashaivamart.in",
+  "https://vel-demo.vercel.app",
   "https://veerashaivamart.com",
   "https://www.veerashaivamart.com",
+  "https://vel-demo-80846.web.app",
+  "https://vel-demo-80846.firebaseapp.com",
   "https://veerashiava-express-logistics.web.app",
   "https://veerashiava-express-logistics.firebaseapp.com",
   process.env.FRONTEND_URL
@@ -48,6 +66,11 @@ app.use(cors({
   credentials: true
 }));
 app.disable('x-powered-by');
+if (onRender || process.env.TRUST_PROXY_HOPS === '1') app.set('trust proxy', 1);
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control','no-store');
+  next();
+});
 app.use(express.json({ limit: '256kb' }));
 
 // Root path health check endpoint for Uptime Robot
@@ -63,76 +86,6 @@ const io = new Server(httpServer, {
     methods: ["GET", "POST"],
     credentials: true
   }
-});
-
-// WebSockets connection handler
-io.on('connection', (socket) => {
-  console.log(`Client connected: ${socket.id}`);
-
-  socket.on('driver_location_update', async (data) => {
-    // Expected payload: { driverName, latitude, longitude }
-    const { driverName, latitude, longitude } = data;
-    if (!driverName || latitude == null || longitude == null) return;
-
-    console.log(`Location update from ${driverName}: ${latitude}, ${longitude}`);
-
-    try {
-      const timestamp = new Date().toISOString();
-
-      // 1. Update driver's current active location in Firestore (doc ID is driverName)
-      await db.collection('driver_locations').doc(driverName).set({
-        driverName,
-        latitude: Number(latitude),
-        longitude: Number(longitude),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      // 2. Fetch last saved history point from Firestore to prevent duplicate coordinate spam
-      const lastHistSnap = await db.collection('driver_locations').doc(driverName).get();
-      let shouldSaveHistory = true;
-      
-      const lastHist = lastHistSnap.exists ? lastHistSnap.data() : null;
-      if (lastHist && lastHist.lastHistLat != null && lastHist.lastHistLng != null) {
-        // Approximate distance check (under 50m)
-        const dy = Number(latitude) - Number(lastHist.lastHistLat);
-        const dx = (Number(longitude) - Number(lastHist.lastHistLng)) * Math.cos(Number(latitude) * Math.PI / 180);
-        const distanceMeters = Math.sqrt(dx * dx + dy * dy) * 111320;
-        if (distanceMeters < 50) {
-          shouldSaveHistory = false;
-        }
-      }
-
-      if (shouldSaveHistory) {
-        await db.collection('driver_location_history').add({
-          driverName,
-          latitude: Number(latitude),
-          longitude: Number(longitude),
-          timestamp: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        
-        // Save this as the last cached history coordinate
-        await db.collection('driver_locations').doc(driverName).update({
-          lastHistLat: Number(latitude),
-          lastHistLng: Number(longitude),
-        });
-      }
-
-      // 3. Broadcast the location event to all other connected clients
-      io.emit('location_update', {
-        driverName,
-        latitude: Number(latitude),
-        longitude: Number(longitude),
-        updatedAt: timestamp,
-      });
-
-    } catch (err) {
-      console.error(`WebSocket location update failed for ${driverName}:`, err);
-    }
-  });
-
-  socket.on('disconnect', () => {
-    console.log(`Client disconnected: ${socket.id}`);
-  });
 });
 
 // Initialize Firebase Admin SDK
@@ -157,6 +110,7 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
 try {
   if (serviceAccount) {
     admin.initializeApp({
+      projectId: onRender ? 'vel-demo-80846' : serviceAccount.project_id,
       credential: admin.credential.cert(serviceAccount)
     });
     console.log("Firebase Admin SDK initialized successfully via Service Account certificate");
@@ -169,6 +123,17 @@ try {
 }
 
 const db = admin.firestore();
+app.get('/api/health', async (_req, res) => {
+  try {
+    if (onRender && serviceAccount?.project_id !== 'vel-demo-80846') {
+      return res.status(503).json({ ready: false, projectMatched: false });
+    }
+    await db.collection('portal_users').limit(1).select().get();
+    res.json({ ready: true });
+  } catch {
+    res.status(503).json({ ready: false });
+  }
+});
 const JWT_SECRET = process.env.JWT_SECRET ||
   (process.env.NODE_ENV === 'production'
     ? null
@@ -176,7 +141,7 @@ const JWT_SECRET = process.env.JWT_SECRET ||
 const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET ||
   (JWT_SECRET ? crypto.createHash('sha256').update(`${JWT_SECRET}:refresh`).digest('hex') : null);
 
-if (!JWT_SECRET || !REFRESH_SECRET) {
+if (!JWT_SECRET || !REFRESH_SECRET || (process.env.NODE_ENV === 'production' && (!process.env.JWT_REFRESH_SECRET || JWT_SECRET === REFRESH_SECRET))) {
   throw new Error('JWT_SECRET and JWT_REFRESH_SECRET are required in production.');
 }
 
@@ -200,7 +165,7 @@ const buildTokenPayload = (user = {}) => ({
   email: user.email || "",
   name: user.name || "",
   role: user.role || "staff",
-  permissions: Array.isArray(user.permissions) ? user.permissions : [],
+  permissions: user.role !== 'driver' && Array.isArray(user.permissions) ? user.permissions : [],
   companyKey: user.companyKey || "vel",
   driverId: user.driverId || undefined,
   firebaseUid: user.firebaseUid || undefined,
@@ -233,7 +198,7 @@ const safeUserResponse = (user = {}) => ({
   name: user.name || "",
   role: user.role || "staff",
   roleLabel: user.roleLabel || user.role || "Staff",
-  permissions: Array.isArray(user.permissions) ? user.permissions : [],
+  permissions: user.role !== 'driver' && Array.isArray(user.permissions) ? user.permissions : [],
   companyKey: user.companyKey || "vel",
   companyName: user.companyName || "Veerashaiva Express Logistics",
   driverId: user.driverId || undefined,
@@ -262,7 +227,7 @@ const ROLE_PERMISSIONS = Object.freeze({
 const hasPermission = (user = {}, permission) => {
   const permissions = new Set([
     ...(ROLE_PERMISSIONS[user.role] || []),
-    ...(Array.isArray(user.permissions) ? user.permissions : []),
+    ...(user.role !== 'driver' && Array.isArray(user.permissions) ? user.permissions : []),
   ]);
   return permissions.has('*') || permissions.has(permission);
 };
@@ -301,19 +266,48 @@ const requireRole = (...roles) => (req, res, next) => {
 
 const loginAttempts = new Map();
 const loginRateLimit = (req, res, next) => {
-  const key = `${req.ip}:${normalizeLoginId(req.body?.username || '')}`;
+  const key = req.path + req.ip;
+  const attempt = {time:Date.now()};
+  res.once('finish', () => {
+    if (req.path === '/api/auth/firebase' && res.statusCode === 200) {
+      loginAttempts.set(key, (loginAttempts.get(key) || []).filter(item => item !== attempt));
+    }
+  });
   const now = Date.now();
-  const recent = (loginAttempts.get(key) || []).filter((time) => now - time < 15 * 60 * 1000);
+  const recent = (loginAttempts.get(key) || []).filter(item => now - item.time < 15 * 60 * 1000);
   if (recent.length >= 10) {
-    return res.status(429).json({ error: 'Too many login attempts. Try again in 15 minutes.' });
+    return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
   }
-  recent.push(now);
+  recent.push(attempt);
   loginAttempts.set(key, recent);
   next();
 };
 
 // --- AUTHENTICATION ENDPOINTS ---
 
+setInterval(() => {
+  for (const [key, times] of loginAttempts) {
+    if (!times.length || Date.now() - times.at(-1).time > 900000) loginAttempts.delete(key);
+  }
+}, 900000).unref();
+
+app.post('/api/track', loginRateLimit, async (req, res) => {
+  const id = String(req.body?.trackingId || '').trim();
+  if (!id || id.length > 80 || id.toUpperCase() === 'N/A') return res.sendStatus(400);
+  try {
+    const bookings = db.collection('bookings');
+    let match = await bookings.where('trackingId', '==', id.toUpperCase()).limit(2).get();
+    if (match.empty) match = await bookings.where('lrNumber', '==', id).limit(2).get();
+    if (match.size !== 1) return res.sendStatus(404);
+    const {trackingId, status, from, to, createdAt, statusHistory} = match.docs[0].data();
+    res.set('Cache-Control','no-store').json({trackingId, status, from, to, createdAt,
+      statusHistory: Array.isArray(statusHistory) ? statusHistory.map(({status, timestamp}) => ({status, timestamp})) : []});
+  } catch {
+    res.sendStatus(503);
+  }
+});
+
+const activeDriver = driver => ['', 'active', 'approved'].includes(String(driver.status || '').trim().toLowerCase());
 const PORTAL_ROLES = new Set(['main_admin', 'admin', 'staff', 'operations']);
 const portalRoleLabel = (role) => ({
   main_admin: 'Main Admin',
@@ -322,19 +316,24 @@ const portalRoleLabel = (role) => ({
   operations: 'Operations Team',
 }[role] || 'Staff');
 
-// Firebase Authentication verifies identity; Firestore controls portal access and role.
+// Google/Firebase Authentication verifies identity; Firestore controls access and role.
 app.post('/api/auth/firebase', loginRateLimit, async (req, res) => {
   try {
     const idToken = String(req.body?.idToken || '');
     const companyKey = normalizeLoginId(req.body?.companyKey || 'vel');
+    if (companyKey !== 'vel') return res.sendStatus(403);
     if (!idToken) {
       return res.status(400).json({ error: 'Firebase ID token is required.' });
     }
 
     const decoded = await admin.auth().verifyIdToken(idToken, true);
     const email = normalizeEmail(decoded.email || '');
+    const signInProvider = decoded.firebase?.sign_in_provider;
+    if (signInProvider !== 'google.com') {
+      return res.status(403).json({ error: 'Sign in with Google is required.' });
+    }
     if (!email || decoded.email_verified !== true) {
-      return res.status(403).json({ error: 'A verified Firebase email is required.' });
+      return res.status(403).json({ error: 'A verified Google email is required.' });
     }
 
     const expectedDocId = `${companyKey}__${email}`;
@@ -347,133 +346,108 @@ app.post('/api/auth/firebase', loginRateLimit, async (req, res) => {
       portalUserDoc = emailMatch.empty ? null : emailMatch.docs[0];
     }
 
-    if (!portalUserDoc) {
+    if (portalUserDoc) {
+      const portalUser = portalUserDoc.data();
+      if (normalizeEmail(portalUser.email || '') !== email) return res.sendStatus(403);
+      if (normalizeLoginId(portalUser.companyKey || 'vel') !== companyKey) {
+        return res.status(403).json({ error: 'This account does not belong to the selected workspace.' });
+      }
+      if (portalUser.firebaseUid && portalUser.firebaseUid !== decoded.uid) {
+        return res.status(403).json({ error: 'Google identity does not match this account.' });
+      }
+      if (portalUser.status !== 'approved') {
+        return res.status(403).json({
+          error: portalUser.status === 'pending'
+            ? 'Your registration is waiting for main admin approval.'
+            : 'This user is not approved to login.',
+        });
+      }
+
+      const role = portalUser.role || portalUser.requestedRole || 'staff';
+      if (!PORTAL_ROLES.has(role)) {
+        return res.status(403).json({ error: 'This account does not have an authorized portal role.' });
+      }
+
+      await portalUserDoc.ref.update({
+        firebaseUid: decoded.uid,
+        authProvider: 'google.com',
+        lastLoginAt: new Date().toISOString(),
+        password: admin.firestore.FieldValue.delete(),
+        passwordHash: admin.firestore.FieldValue.delete(),
+      }, {lastUpdateTime: portalUserDoc.updateTime});
+
+      const authUser = {
+        ...portalUser,
+        email,
+        name: portalUser.name || decoded.name || email,
+        loginId: portalUser.username || email,
+        role,
+        roleLabel: portalRoleLabel(role),
+        companyKey,
+        firebaseUid: decoded.uid,
+      };
+
+      return res.json({ ...issueTokens(authUser), user: safeUserResponse(authUser) });
+    }
+
+    // Drivers are approved by an administrator using the Google email on the
+    // driver record. The first successful sign-in binds that Firebase UID.
+    let driverSnap = await db.collection('drivers')
+      .where('firebaseUid', '==', decoded.uid)
+      .limit(2)
+      .get();
+    if (driverSnap.empty) {
+      driverSnap = await db.collection('drivers')
+        .where('email', '==', email)
+        .limit(2)
+        .get();
+    }
+    if (driverSnap.size !== 1) {
       return res.status(403).json({
-        error: 'This Google/Firebase account has not been granted portal access.',
+        error: 'This Google account is not assigned to an approved portal user or driver.',
       });
     }
 
-    const portalUser = portalUserDoc.data();
-    if (normalizeLoginId(portalUser.companyKey || 'vel') !== companyKey) {
-      return res.status(403).json({ error: 'This account does not belong to the selected workspace.' });
+    const driverDoc = driverSnap.docs[0];
+    const driver = driverDoc.data();
+    if (!driver.name || companyKey !== 'vel' || (driver.firebaseUid && driver.firebaseUid !== decoded.uid) ||
+        normalizeEmail(driver.email || '') !== email || !activeDriver(driver)) {
+      return res.status(403).json({ error: 'Your driver account is inactive. Please contact the admin.' });
     }
-    if (portalUser.status !== 'approved') {
-      return res.status(403).json({
-        error: portalUser.status === 'pending'
-          ? 'Your registration is waiting for main admin approval.'
-          : 'This user is not approved to login.',
-      });
+    const names = await db.collection('drivers').where('name', '==', driver.name).limit(2).get();
+    if (!driver.name || names.size !== 1 || names.docs[0].id !== driverDoc.id) {
+      return res.status(403).json({error:'Ask the administrator to resolve duplicate or missing driver names.'});
     }
-
-    const role = portalUser.role || portalUser.requestedRole || 'staff';
-    if (!PORTAL_ROLES.has(role)) {
-      return res.status(403).json({ error: 'This account does not have an authorized portal role.' });
-    }
-
-    const firebaseProvider = decoded.firebase?.sign_in_provider || 'firebase';
-    await portalUserDoc.ref.update({
+    const binding = db.batch();
+    binding.set(db.collection('driver_bindings').doc(decoded.uid), {driverId:driverDoc.id});
+    binding.update(driverDoc.ref, {
       firebaseUid: decoded.uid,
-      authProvider: firebaseProvider,
-      lastLoginAt: new Date().toISOString(),
-      passwordHash: admin.firestore.FieldValue.delete(),
-    });
-
-    const authUser = {
-      ...portalUser,
       email,
-      name: portalUser.name || decoded.name || email,
-      loginId: portalUser.username || email,
-      role,
-      roleLabel: portalRoleLabel(role),
+      authProvider: 'google.com',
+      lastLoginAt: new Date().toISOString(),
+      password: admin.firestore.FieldValue.delete(),
+      passwordHash: admin.firestore.FieldValue.delete(),
+      driverLoginId: admin.firestore.FieldValue.delete(),
+    }, { lastUpdateTime: driverDoc.updateTime });
+    await binding.commit();
+    const authUser = {
+      ...driver,
+      email,
+      loginId: email,
+      driverId: driverDoc.id,
+      role: 'driver',
+      roleLabel: 'Driver',
       companyKey,
+      companyName: 'Veerashaiva Express Logistics',
       firebaseUid: decoded.uid,
     };
-
-    return res.json({
-      ...issueTokens(authUser),
-      user: safeUserResponse(authUser),
-    });
+    return res.json({ ...issueTokens(authUser), user: safeUserResponse(authUser) });
   } catch (error) {
     if (error?.code?.startsWith('auth/')) {
       return res.status(401).json({ error: 'Invalid or expired Firebase session.' });
     }
     console.error('Firebase login route error:', error);
     return res.status(500).json({ error: 'Internal server error during Firebase authentication.' });
-  }
-});
-
-// Driver credentials remain on the legacy endpoint; portal admins cannot use it.
-app.post('/api/auth/login', loginRateLimit, async (req, res) => {
-  try {
-    const { companyKey, username, password } = req.body;
-    const safeLoginId = normalizeLoginId(username);
-
-    if (!safeLoginId || !password) {
-      return res.status(400).json({ error: "Username and password are required." });
-    }
-
-    // Check drivers collection
-    const driverSnap = await db.collection('drivers')
-      .where('driverLoginId', '==', safeLoginId)
-      .limit(1)
-      .get();
-
-    let driverDoc = null;
-    if (!driverSnap.empty) {
-      driverDoc = driverSnap.docs[0];
-    } else {
-      const driverPhoneSnap = await db.collection('drivers')
-        .where('phone', '==', safeLoginId)
-        .limit(1)
-        .get();
-      if (!driverPhoneSnap.empty) {
-        driverDoc = driverPhoneSnap.docs[0];
-      }
-    }
-
-    if (driverDoc) {
-      const driver = driverDoc.data();
-      
-      const driverHash = driver.passwordHash || driver.password || "";
-      const driverUsesBcrypt = String(driverHash).startsWith('$2');
-      const driverPasswordMatches = driverUsesBcrypt
-        ? await bcrypt.compare(password, driverHash)
-        : String(driverHash) === String(password);
-      if (!driverPasswordMatches) {
-        return res.status(400).json({ error: "Invalid credentials." });
-      }
-
-      if (driver.status === 'inactive') {
-        return res.status(403).json({ error: "Your driver account is inactive. Please contact the admin." });
-      }
-
-      if (!driverUsesBcrypt) {
-        await driverDoc.ref.update({
-          passwordHash: await bcrypt.hash(password, 12),
-          password: admin.firestore.FieldValue.delete(),
-          passwordMigratedAt: new Date().toISOString(),
-        });
-      }
-      const authUser = {
-        ...driver,
-        loginId: driver.driverLoginId || driver.phone,
-        driverId: driverDoc.id,
-        role: "driver",
-        roleLabel: "Driver",
-        companyKey,
-        companyName: "Veerashaiva Express Logistics",
-      };
-
-      return res.json({
-        ...issueTokens(authUser),
-        user: safeUserResponse(authUser),
-      });
-    }
-
-    return res.status(400).json({ error: "Invalid credentials." });
-  } catch (error) {
-    console.error("Login route error:", error);
-    res.status(500).json({ error: "Internal server error during authentication." });
   }
 });
 
@@ -488,30 +462,36 @@ app.post('/api/auth/refresh', async (req, res) => {
       return res.status(403).json({ error: 'Invalid refresh token.' });
     }
 
+    if (!claims.firebaseUid) return res.sendStatus(403);
+    const firebaseUser = await admin.auth().getUser(claims.firebaseUid);
+    if (firebaseUser.disabled || !firebaseUser.emailVerified ||
+        claims.iat * 1000 < Date.parse(firebaseUser.tokensValidAfterTime)) {
+      return res.status(403).json({ error: 'Sign in again with Google.' });
+    }
     let authUser = null;
     if (claims.role === 'driver' && claims.driverId) {
       const driverDoc = await db.collection('drivers').doc(claims.driverId).get();
-      if (driverDoc.exists && driverDoc.data().status !== 'inactive') {
+      if (driverDoc.exists &&
+          activeDriver(driverDoc.data()) && normalizeEmail(driverDoc.data().email || '') === normalizeEmail(firebaseUser.email) &&
+          driverDoc.data().firebaseUid === claims.firebaseUid) {
         const driver = driverDoc.data();
         authUser = {
           ...driver,
-          loginId: driver.driverLoginId || driver.phone,
+          loginId: driver.email || claims.email || '',
           driverId: driverDoc.id,
           role: 'driver',
           roleLabel: 'Driver',
+          firebaseUid: claims.firebaseUid,
         };
       }
     } else if (claims.firebaseUid) {
-      const firebaseUser = await admin.auth().getUser(claims.firebaseUid);
-      if (firebaseUser.disabled) {
-        return res.status(403).json({ error: 'Firebase account is disabled.' });
-      }
       const portalSnap = await db.collection('portal_users')
         .where('firebaseUid', '==', claims.firebaseUid)
-        .limit(1)
+        .limit(2)
         .get();
-      if (!portalSnap.empty && portalSnap.docs[0].data().status === 'approved') {
+      if (portalSnap.size === 1 && portalSnap.docs[0].data().status === 'approved') {
         const portalUser = portalSnap.docs[0].data();
+        if (normalizeEmail(portalUser.email) !== normalizeEmail(firebaseUser.email)) return res.sendStatus(403);
         const role = portalUser.role || portalUser.requestedRole || 'staff';
         if (!PORTAL_ROLES.has(role)) {
           return res.status(403).json({ error: 'Portal role is no longer authorized.' });
@@ -536,7 +516,7 @@ app.post('/api/auth/refresh', async (req, res) => {
 });
 
 // Register request endpoint (inserts securely)
-app.post('/api/auth/register-request', async (req, res) => {
+app.post('/api/auth/register-request', loginRateLimit, async (req, res) => {
   try {
     const { idToken, name, username, email, companyKey, companyName, requestedRole } = req.body;
 
@@ -548,8 +528,14 @@ app.post('/api/auth/register-request', async (req, res) => {
     const safeEmail = normalizeEmail(email);
     const safeUsername = normalizeLoginId(username);
     const safeCompanyKey = normalizeLoginId(companyKey);
-    if (!decoded.email || normalizeEmail(decoded.email) !== safeEmail) {
-      return res.status(403).json({ error: 'Firebase account does not match the registration email.' });
+    if (decoded.firebase?.sign_in_provider !== 'google.com') {
+      return res.status(403).json({ error: 'Register with Google is required.' });
+    }
+    if (!decoded.email || decoded.email_verified !== true || normalizeEmail(decoded.email) !== safeEmail) {
+      return res.status(403).json({ error: 'The verified Google account does not match the registration email.' });
+    }
+    if (safeCompanyKey !== 'vel' || !/^[a-z0-9._-]{1,50}$/.test(safeUsername) || !String(name).trim() || String(name).length > 100) {
+      return res.status(400).json({error: 'Check your name, workspace and user ID.'});
     }
     if (!PORTAL_ROLES.has(requestedRole || 'admin') || requestedRole === 'main_admin') {
       return res.status(400).json({ error: 'Invalid requested role.' });
@@ -571,12 +557,12 @@ app.post('/api/auth/register-request', async (req, res) => {
       return res.status(400).json({ error: 'Email is already registered.' });
     }
 
-    await db.collection('portal_users').doc(userDocId).set({
+    await db.collection('portal_users').doc(userDocId).create({
       name: String(name).trim(),
       username: safeUsername,
       email: safeEmail,
       firebaseUid: decoded.uid,
-      authProvider: decoded.firebase?.sign_in_provider || 'password',
+      authProvider: 'google.com',
       companyKey: safeCompanyKey,
       companyName: companyName || "Veerashaiva Express Logistics",
       requestedRole: requestedRole || "admin",
@@ -596,6 +582,28 @@ app.post('/api/auth/register-request', async (req, res) => {
 
 // --- SECURE DATA RETRIEVAL (DRIVER DASHBOARD) ---
 
+app.get('/api/driver/settings', authenticateToken, requireRole('driver'), async (req,res) => {
+  try {
+    const settings = (await db.doc('settings/company_profile').get()).data() || {};
+    const result = {driverBookingEnabled: settings.driverBookingEnabled !== false, salaryPayoutDay: settings.salaryPayoutDay || 10};
+    if (result.driverBookingEnabled && req.query.options === 'yes') {
+      const [parties, vehicles, bookings] = await Promise.all([
+        db.collection('parties').select('name').get(), db.collection('vehicles').select('number').get(),
+        db.collection('bookings').select('lrNumber').get(),
+      ]);
+      result.parties = parties.docs.map(doc => doc.data().name).filter(Boolean);
+      result.vehicles = vehicles.docs.map(doc => doc.data().number).filter(Boolean);
+      result.nextLr = bookings.docs.reduce((next, doc) => {
+        const n = Number(doc.data().lrNumber);
+        return Number.isSafeInteger(n) ? Math.max(next, n + 1) : next;
+      }, 1).toString().padStart(3,'0');
+    }
+    res.json(result);
+  } catch {
+    res.status(503).json({error:'Driver settings unavailable.'});
+  }
+});
+
 // Returns sanitized dashboard data for logged-in driver only
 app.get('/api/driver/dashboard-data', authenticateToken, requireRole('driver'), async (req, res) => {
   try {
@@ -607,16 +615,16 @@ app.get('/api/driver/dashboard-data', authenticateToken, requireRole('driver'), 
 
     // Parallel fetch of driver profile, bookings, transactions and submissions
     const [driverProfileSnap, bookingsSnap, transactionsSnap, submissionsSnap] = await Promise.all([
-      db.collection('drivers').where('name', '==', driverName).limit(1).get(),
+      db.collection('drivers').doc(req.user.driverId).get(),
       db.collection('bookings').get(), // Let's optimize: query where driver or driver2 matches
       db.collection('transactions').get(), // We will scan/filter based on driverName to construct calculations
       db.collection('driver_submissions').get()
     ]);
 
-    let profile = null;
-    if (!driverProfileSnap.empty) {
-      profile = driverProfileSnap.docs[0].data();
-    }
+    const driver = driverProfileSnap.data();
+    if (!driver || driver.firebaseUid !== req.user.firebaseUid || !activeDriver(driver)) return res.sendStatus(403);
+    const {salary, salaryType, commissionRate, kmRate} = driver;
+    const profile = { salary, salaryType, commissionRate, kmRate };
 
     const bookings = bookingsSnap.docs
       .map(doc => ({ id: doc.id, ...doc.data() }))
@@ -633,7 +641,7 @@ app.get('/api/driver/dashboard-data', authenticateToken, requireRole('driver'), 
     );
 
     const driverSubmissions = allSubmissions.filter(
-      s => getDriverTransactionName(s) === driverName
+      s => getDriverTransactionName(s) === driverName && ['pending','pending approval'].includes(String(s.status || 'pending').toLowerCase())
     );
 
     // Calculate wallet balance securely on backend
@@ -1506,46 +1514,14 @@ app.post(
 );
 
 // --- NOTIFICATIONS (EMAILJS PROXY) ---
-app.post('/api/notifications/send-otp', loginRateLimit, async (req, res) => {
+app.post('/api/notifications/unsubscribe', loginRateLimit, async (req, res) => {
+  const id = req.body?.id;
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return res.sendStatus(400);
   try {
-    const { toEmail, passcode, companyName, userName, expiryMinutes } = req.body;
-    const serviceId = process.env.EMAILJS_SERVICE_ID;
-    const templateId = process.env.EMAILJS_TEMPLATE_ID || "template_j6wca4f";
-    const publicKey = process.env.EMAILJS_PUBLIC_KEY;
-    const privateKey = process.env.EMAILJS_PRIVATE_KEY;
-    if (!serviceId || !publicKey) {
-      return res.status(503).json({ error: 'Email notifications are not configured.' });
-    }
-
-    const payload = {
-      service_id: serviceId,
-      template_id: templateId,
-      user_id: publicKey,
-      template_params: {
-        email: toEmail,
-        passcode,
-        time: `${expiryMinutes || 10} minutes`,
-        company_name: companyName,
-        user_name: userName || "Team User",
-      },
-    };
-    
-    if (privateKey) payload.accessToken = privateKey;
-
-    const response = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(errorText || "Failed to send OTP email.");
-    }
-    res.json({ success: true });
-  } catch (error) {
-    console.error("Email OTP error:", error);
-    res.status(500).json({ error: "Failed to send email." });
+    await db.collection('email_opt_outs').doc(id).set({ updatedAt: FieldValue.serverTimestamp() });
+    res.json({success:true});
+  } catch {
+    res.sendStatus(503);
   }
 });
 
@@ -1553,6 +1529,12 @@ app.post('/api/notifications/send-customer-bill', authenticateToken, requirePerm
   try {
     const { toEmail, customerName, trackingId, lrNumber, loadingDate, vehicle, fromLocation, toLocation, material, weight, paymentMode, freight, advance } = req.body;
     
+    const email = normalizeEmail(String(toEmail || ''));
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.sendStatus(400);
+    const emailId = crypto.createHmac('sha256', process.env.EMAIL_PREFERENCE_SECRET || JWT_SECRET).update(email).digest('hex');
+    if ((await db.collection('email_opt_outs').doc(emailId).get()).exists) {
+      return res.json({success: false, skipped: true});
+    }
     const serviceId = process.env.EMAILJS_SERVICE_ID;
     const templateId = "template_pinwrjf";
     const publicKey = process.env.EMAILJS_PUBLIC_KEY;
@@ -1568,7 +1550,8 @@ app.post('/api/notifications/send-customer-bill', authenticateToken, requirePerm
       template_id: templateId,
       user_id: publicKey,
       template_params: {
-        to_email: toEmail,
+        unsubscribe_url: (process.env.FRONTEND_URL || 'https://vel-demo-80846.web.app').replace(/\/$/, '') + '/unsubscribe#' + emailId,
+        to_email: email,
         customer_email: toEmail,
         customer_name: customerName,
         tracking_id: trackingId,
@@ -1611,7 +1594,10 @@ app.get('/api/driver/locations', authenticateToken, requirePermission('tracking.
     const snapshot = await db.collection('driver_locations').get();
     const locations = snapshot.docs.map(doc => ({
       id: doc.id,
-      ...doc.data(),
+      driverName: doc.data().driverName,
+      latitude: doc.data().latitude,
+      longitude: doc.data().longitude,
+      updatedAt: doc.data().updatedAt?.toDate?.().toISOString() || null,
     }));
     res.json(locations);
   } catch (error) {
@@ -1629,12 +1615,14 @@ app.get('/api/driver/location-history/:driverName', authenticateToken, requirePe
       return res.status(400).json({ error: "Missing driverName parameter." });
     }
 
-    // 24 hours ago timestamp
-    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-
+    const date = req.query.date;
+    const start = date ? new Date(date + 'T00:00:00+05:30') : new Date(Date.now() - 86400000);
+    if (!Number.isFinite(start.getTime())) return res.sendStatus(400);
+    const end = new Date(start.getTime() + 86400000);
     const snapshot = await db.collection('driver_location_history')
         .where('driverName', '==', driverName)
-        .where('timestamp', '>=', twentyFourHoursAgo)
+        .where('timestamp', '>=', start)
+        .where('timestamp', '<', end)
         .get();
 
     const pathData = snapshot.docs
@@ -1658,8 +1646,49 @@ app.get('/api/driver/location-history/:driverName', authenticateToken, requirePe
   }
 });
 
+io.use((socket, next) => {
+  try {
+    const token = socket.handshake.auth.token || socket.handshake.headers.authorization?.split(' ')[1];
+    const user = jwt.verify(token, JWT_SECRET);
+    if (user.tokenType !== 'access' || !user.firebaseUid || !hasPermission(user, 'tracking.read') || user.role === 'driver') throw new Error();
+    socket.data.expires = user.exp * 1000;
+    next();
+  } catch {
+    next(new Error('Tracking authorization required'));
+  }
+});
+io.on('connection', socket => {
+  const timer = setTimeout(() => socket.disconnect(true), socket.data.expires - Date.now());
+  socket.on('disconnect', () => clearTimeout(timer));
+});
+
+app.post('/api/driver/location', authenticateToken, requireRole('driver'), async (req, res) => {
+  const { latitude, longitude } = req.body || {};
+  const { name: driverName, driverId, firebaseUid } = req.user;
+  if (!driverId || !firebaseUid || !driverName || !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+      !Number.isFinite(longitude) || Math.abs(longitude) > 180) return res.sendStatus(400);
+  try {
+    const current = db.collection('driver_locations').doc(driverName);
+    const point = { driverName, driverId, latitude, longitude };
+    await db.runTransaction(async tx => {
+      const last = (await tx.get(current)).data();
+      const distance = Math.hypot(latitude - last?.lastHistLat,
+        (longitude - last?.lastHistLng) * Math.cos(latitude * Math.PI / 180)) * 111320;
+      const save = last?.driverId !== driverId || !Number.isFinite(distance) || distance >= 50;
+      const timestamp = FieldValue.serverTimestamp();
+      tx.set(current, { ...point, updatedAt: timestamp,
+        ...(save && { lastHistLat: latitude, lastHistLng: longitude }) }, { merge: true });
+      if (save) tx.create(db.collection('driver_location_history').doc(), { ...point, timestamp });
+    });
+    io.emit('location_update', { ...point, updatedAt: new Date().toISOString() });
+    res.json({ saved: true });
+  } catch {
+    res.status(500).json({error: 'Unable to record location.'});
+  }
+});
+
 // Run server
 const PORT = process.env.PORT || 5000;
-httpServer.listen(PORT, () => {
+httpServer.listen(PORT, process.env.HOST || (onRender || process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'), () => {
   console.log(`Backend server is running securely on port ${PORT}`);
 });

@@ -160,3 +160,12 @@ test("historical salary schemes prevent commission on fixed and per-km months", 
   assert.equal(result.commissionEarned, 5000);
   assert.deepEqual(result.details.map((item) => item.earning), [0, 0, 5000]);
 });
+
+test('only undecided expenses count toward pending salary deductions', () => {
+  const submissions = ['pending', 'Pending Approval', 'approved', 'Rejected'].map(status => ({
+    driverName: 'Driver One', date: '2026-07-12', status, amount: 50, deductionSource: 'driver_salary',
+  }));
+  const summary = getDriverMonthSummary({name:'Driver One',salaryType:'fixed',salary:1000},
+    '2026-07', [], [], submissions);
+  assert.equal(summary.pendingDeductions, 100);
+});
