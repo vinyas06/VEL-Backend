@@ -47,6 +47,7 @@ const allowedOrigins = [
   "http://localhost:5175",
   "http://localhost:3000",
   "https://veerashaivamart.in",
+  "https://vel.veerashaivamart.in",
   "https://vel-demo.vercel.app",
   "https://veerashaivamart.com",
   "https://www.veerashaivamart.com",
@@ -1630,7 +1631,7 @@ app.post('/api/notifications/send-customer-bill', authenticateToken, requirePerm
       template_id: templateId,
       user_id: publicKey,
       template_params: {
-        unsubscribe_url: (process.env.FRONTEND_URL || 'https://vel-demo-80846.web.app').replace(/\/$/, '') + '/unsubscribe#' + emailId,
+        unsubscribe_url: (process.env.FRONTEND_URL || 'https://vel.veerashaivamart.in').replace(/\/$/, '') + '/unsubscribe#' + emailId,
         to_email: email,
         customer_email: toEmail,
         customer_name: customerName,
