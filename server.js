@@ -1,3 +1,4 @@
+import { browserPolicy } from './browser-policy.js';
 import express from 'express';
 import { batteSummary } from './batte.js';
 import { getActiveSalaryScheme } from './calculations.js';
@@ -38,34 +39,16 @@ const admin = {
 
 const app = express();
 const onRender = process.env.RENDER === 'true';
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "http://127.0.0.1:4173",
-  "http://localhost:4173",
-  "http://localhost:5174",
-  "http://localhost:5175",
-  "http://localhost:3000",
-  "https://veerashaivamart.in",
-  "https://vel.veerashaivamart.in",
-  "https://vel-demo.vercel.app",
-  "https://veerashaivamart.com",
-  "https://www.veerashaivamart.com",
-  "https://vel-demo-80846.web.app",
-  "https://vel-demo-80846.firebaseapp.com",
-  "https://veerashiava-express-logistics.web.app",
-  "https://veerashiava-express-logistics.firebaseapp.com",
-  process.env.FRONTEND_URL
-].filter(Boolean);
-
+const policy = browserPolicy(process.env);
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'no-referrer');
+  if (!policy.accepts(req.headers.origin)) return res.sendStatus(403);
+  next();
+});
 app.use(cors({
-  origin: function (origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
+  origin: policy.origins,
   credentials: true
 }));
 app.disable('x-powered-by');
@@ -84,8 +67,9 @@ app.get('/', (req, res) => {
 // Setup HTTP Server & WebSockets
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
+  allowRequest: (req, done) => done(null, policy.accepts(req.headers.origin)),
   cors: {
-    origin: allowedOrigins,
+    origin: policy.origins,
     methods: ["GET", "POST"],
     credentials: true
   }
@@ -97,8 +81,8 @@ let serviceAccount = null;
 if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
   try {
     serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-  } catch (error) {
-    console.error("Error parsing FIREBASE_SERVICE_ACCOUNT_JSON env var:", error.message);
+  } catch {
+    throw new Error("Invalid Firebase service account configuration");
   }
 } else {
   try {
@@ -121,8 +105,8 @@ try {
     admin.initializeApp();
     console.log("Firebase Admin SDK initialized with default credentials");
   }
-} catch (initError) {
-  console.error("Critical error during Firebase Admin SDK initialization:", initError.message);
+} catch {
+  throw new Error("Firebase Admin SDK initialization failed");
 }
 
 const db = admin.firestore();
@@ -1631,7 +1615,7 @@ app.post('/api/notifications/send-customer-bill', authenticateToken, requirePerm
       template_id: templateId,
       user_id: publicKey,
       template_params: {
-        unsubscribe_url: (process.env.FRONTEND_URL || 'https://vel.veerashaivamart.in').replace(/\/$/, '') + '/unsubscribe#' + emailId,
+        unsubscribe_url: policy.frontend + '/unsubscribe#' + emailId,
         to_email: email,
         customer_email: toEmail,
         customer_name: customerName,
